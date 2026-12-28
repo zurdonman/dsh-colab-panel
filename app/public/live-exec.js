@@ -144,7 +144,7 @@ async function execPoll() {
   if (state.execClearedAt && e.startedAt && new Date(e.startedAt).getTime() < state.execClearedAt) return;
   if (e.id !== seen.id) {
     seen.id = e.id; seen.len = 0; seen.text = ''; seen.pending = ''; seen.done = false; seen.lastAt = Date.now();
-    execPushLog('[' + new Date().toLocaleTimeString() + '] ▶ ' + (e.label || 'Ejecución') + ' — iniciada');
+    
   }
   const out = String(e.output || '');
   if (out.length < seen.len) { seen.len = 0; seen.text = ''; seen.pending = ''; }
@@ -157,12 +157,11 @@ async function execPoll() {
     const parts = seen.pending.split('\n');
     seen.pending = parts.pop();
     // El log en vivo no se vuelca al Registro (creceria sin fin): vive en Ejecucion.
-    if (parts.length && e.label !== 'Log de Studio en vivo') execPushLog(parts.join('\n'));
+    /* Registro: fuente servidor /api/activity (todo, incluido log vivo) */
   }
   if (!seen.done && e.status !== 'running') {
     seen.done = true;
-    if (seen.pending) { execPushLog(seen.pending); seen.pending = ''; }
-    execPushLog('[' + new Date().toLocaleTimeString() + '] ' + (e.status === 'done' ? '✔' : '✖') + ' ' + (e.label || 'Ejecución') + ' — ' + (e.status === 'done' ? 'terminada' : 'error') + (e.exitCode != null ? ' (rc=' + e.exitCode + ')' : ''));
+seen.pending='';
   }
   state.execLast = e;
   execRender(e);
@@ -289,3 +288,22 @@ async function studioLog() {
   studioBtn();
   refreshExecView();
 }
+
+/* Registro de actividad EN VIVO desde servidor: celdas, comandos y log Studio,
+   automatico sin recargar, sobrevive a recargar la pagina. */
+state.actSeq = 0; state.actLines = [];
+async function activityPoll() {
+  try {
+    const x = await fetch('/api/activity', {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({since: state.actSeq})});
+    const r = await x.json();
+    if (r && r.items && r.items.length) {
+      for (const it of r.items) { state.actLines.push(it.line); state.actSeq = Math.max(state.actSeq, it.seq); }
+      state.actLines = state.actLines.slice(-1500);
+      const el = document.getElementById('logs');
+      if (el) { const b = el.scrollHeight - el.scrollTop - el.clientHeight < 60; el.innerHTML = logHtml(state.actLines.join('\n')); if (b) el.scrollTop = el.scrollHeight; }
+    }
+  } catch (e) {}
+}
+setInterval(activityPoll, 1000); activityPoll();
+/* Watchdog cliente: si SSE se corta, EventSource reconecta solo; ademas sondeo estado */
+setInterval(async () => { try { const x = await fetch('/api/studio/log/status',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}); const r = await x.json(); if (r) { state.studioFollowing = !!r.following; studioBtn(); } } catch(e){} }, 5000);

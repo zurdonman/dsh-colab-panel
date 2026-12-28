@@ -84,10 +84,15 @@ async function waitAuth(r) { const start = Date.now(); while (!r.done && Date.no
 // --- registro de ejecuciones: la vista «Ejecución» es persistente y solo muestra la celda en curso ---
 const EXEC_FILE = join(ROOT, 'prueba', 'last_exec.json');
 let execRec = null;
+// Registro de actividad en servidor: todo (celdas, comandos, log Studio) con seq,
+// el navegador lo sigue solo por /api/activity sin recargar ni perder al recargar.
+const activity=[]; let activitySeq=0;
+function actPush(text){ for(const line of String(text||'').split('\n')){ if(!line.trim()) continue; activity.push({seq:++activitySeq,at:new Date().toISOString(),line:line.slice(0,2000)}); } while(activity.length>3000) activity.shift(); }
+function actStamp(label,mark){ actPush('['+new Date().toLocaleTimeString('es-ES')+'] '+mark+' '+label); }
 try { execRec = JSON.parse(readFileSync(EXEC_FILE, 'utf8')); } catch {}
 let execSaveT = null;
 function execSaveRec(rec) { if (execRec !== rec) return; clearTimeout(execSaveT); execSaveT = setTimeout(() => { try { writeFileSync(EXEC_FILE, JSON.stringify(execRec)); } catch {} }, 300); }
-function execStart(d, label) { execRec = {id: randomUUID().slice(0, 8), label: String((d && d.label) || label || 'Ejecución').slice(0, 140), session: String((d && d.session) || ''), source: String((d && d.source) || '').slice(0, 12000), status: 'running', startedAt: new Date().toISOString(), endedAt: null, exitCode: null, output: '', quiet: Boolean(d && d.quiet)}; execSaveRec(execRec); return execRec; }
+function execStart(d, label) { execRec = {id: randomUUID().slice(0, 8), label: String((d && d.label) || label || 'Ejecución').slice(0, 140), session: String((d && d.session) || ''), source: String((d && d.source) || '').slice(0, 12000), status: 'running', startedAt: new Date().toISOString(), endedAt: null, exitCode: null, output: '', quiet: Boolean(d && d.quiet)}; execSaveRec(execRec); actStamp(execRec.label,'▶'); const _src1=String(execRec.source||'').split('\n').map(x=>x.trim()).filter(Boolean)[0]||''; actPush('[Muse] Ejecutando: '+execRec.label+(_src1&&_src1!==execRec.label?' — '+_src1.slice(0,180):'')); if(execRec.source) actPush(execRec.source.split('\n').slice(0,5).join('\n')); return execRec; }
 
 // --- celdas notebook: transformar magics y no encolar tras kernel ocupado ---
 // OJO probado 2026-12-28: el kernel de Colab solo publica por IOPub lo que sale
@@ -146,7 +151,7 @@ function transformCellSource(src){
 }
 function busyCellError(d){
   // El seguidor del log en vivo cede el kernel solo (execRun lo para y lo reanuda).
-  if(execRec && execRec.status==='running' && execRec===studioFollow.rec) return null;
+  if(execRec && execRec.status==='running' && (execRec===studioFollow.rec || execRec.label==='Log de Studio en vivo')) return null; // seguidor huerfano tras reinicio panel: execRun reinicia kernel
   if(execRec && execRec.status==='running' && !(d&&d.force)){
     const mins=Math.round((Date.now()-new Date(execRec.startedAt).getTime())/60000);
     return {ok:false,code:null,busy:true,stdout:'',stderr:'[panel] Ya hay una celda en ejecucion en esta sesion ('+execRec.label+', desde hace '+mins+' min). El kernel de Colab esta ocupado (p.ej. Studio lanzado con launch_colab.py nunca termina) y esta celda se quedaria en cola sin salida. Para la celda anterior o usa una sesion nueva; no se ha encolado nada.'};
@@ -193,13 +198,13 @@ async function startStudioFollow(ses, {tail = 120} = {}) {
   ses = session(ses);
   studioFollow.desired = true; studioFollow.session = ses;
   if (studioFollow.rec && studioFollow.rec.status === 'running') return {ok: true, following: true, already: true};
-  if (execRec && execRec.status === 'running') return {ok: false, busy: true, following: false, stderr: '[panel] Kernel ocupado por ' + execRec.label + '; el log en vivo arrancara al terminar o para esa celda.'};
+  if (execRec && execRec.status === 'running') { setTimeout(()=>{ if(studioFollow.desired && !(studioFollow.rec&&studioFollow.rec.status==='running')) startStudioFollow(ses,{tail:60}).catch(()=>{}); },3000).unref(); return {ok: false, busy: true, following: false, stderr: '[panel] Kernel ocupado por ' + execRec.label + '; el log en vivo arrancara solo al terminar.'}; }
   const dir = await mkdtemp(join(tmpdir(), 'dsh-studiolive-')), f = join(dir, 'cell.py');
   await writeFile(f, followCellSource(tail));
   const rec = execStart({session: ses, label: 'Log de Studio en vivo', source: 'tail -f /content/studio.log'}, 'Log de Studio en vivo');
   studioFollow.rec = rec;
   sseSend({type: 'status', following: true});
-  runColab(['exec', '--timeout', '21600', '-s', ses, '-f', f], {timeout: 21660000, onProc: (p) => { studioFollow.proc = p; }, onData: (t) => { studioFollow.retries = 0; rec.output = (rec.output + String(t)); if (rec.output.length > 200000) rec.output = rec.output.slice(-150000); execSaveRec(rec); sseSend({type: 'chunk', text: String(t)}); }})
+  runColab(['exec', '--timeout', '21600', '-s', ses, '-f', f], {timeout: 21660000, onProc: (p) => { studioFollow.proc = p; }, onData: (t) => { studioFollow.retries = 0; rec.output = (rec.output + String(t)); if (rec.output.length > 200000) rec.output = rec.output.slice(-150000); execSaveRec(rec); sseSend({type: 'chunk', text: String(t)}); actPush(String(t)); }})
     .then((r) => {
       const ranMs = Date.now() - new Date(rec.startedAt).getTime();
       if (studioFollow.rec === rec) {
@@ -209,8 +214,9 @@ async function startStudioFollow(ses, {tail = 120} = {}) {
         // Si murio solo (timeout de celda, kernel reiniciando tras ceder: 503),
         // reanudar con espera creciente sin duplicar cola; rendirse a los 6 intentos.
         if (studioFollow.desired && !studioFollow.yielding) {
-          if (studioFollow.retries < 6) { const wait = Math.min(30000, 2000 * Math.pow(2, studioFollow.retries)); studioFollow.retries++; setTimeout(() => startStudioFollow(ses, {tail: 0}).catch(() => {}), wait).unref(); }
-          else studioFollow.desired = false;
+          const wait = Math.min(30000, 2000 * Math.pow(2, Math.min(4, studioFollow.retries))); studioFollow.retries++;
+          actPush('[panel] seguidor log caido, reintento en '+Math.round(wait/1000)+' s');
+          setTimeout(() => startStudioFollow(ses, {tail: 0}).catch(() => {}), wait).unref();
         }
       }
       setTimeout(() => rm(dir, {recursive: true, force: true}), 30000).unref();
@@ -230,20 +236,27 @@ async function stopStudioFollow({restartKernel = true, keepDesired = false} = {}
   return {ok: true, following: false};
 }
 
+// Watchdog: si el log debe seguir y no sigue (caida, cesion, busy), reanudar solo.
+setInterval(()=>{ try{ if(studioFollow.desired && !studioFollow.yielding && !(studioFollow.rec&&studioFollow.rec.status==='running') && !(execRec&&execRec.status==='running') && studioFollow.session) startStudioFollow(studioFollow.session,{tail:60}).catch(()=>{}); }catch{} },5000).unref();
 async function execRun(d, label, make) {
   // Auto-cesion: el log en vivo suelta el kernel para esta celda y vuelve solo.
   let resume = false;
+  if (!(d && d.local) && execRec && execRec.status==='running' && execRec.label==='Log de Studio en vivo' && studioFollow.rec!==execRec) {
+    actPush('[panel] seguidor huerfano tras reinicio, reiniciando kernel para liberar');
+    try { await runColab(['restart-kernel','-s',session((d&&d.session)||execRec.session||studioFollow.session||'dsh-colab')],{timeout:120000}); } catch {}
+    if (studioFollow.desired) resume = true;
+  }
   if (!(d && d.local) && studioFollow.rec && studioFollow.rec.status === 'running') {
     resume = studioFollow.desired; studioFollow.yielding = true;
     try { await stopStudioFollow({restartKernel: true, keepDesired: true}); } catch {}
   }
   try {
     const rec = execStart(d, label); let r;
-    try { r = await make((t) => { rec.output = (rec.output + String(t)); execSaveRec(rec); }); }
+    try { r = await make((t) => { rec.output = (rec.output + String(t)); actPush(String(t)); execSaveRec(rec); }); }
     catch (e) { rec.output = (rec.output + `\n[panel] Error: ${e.message}\n`); if (rec.status === 'running') { rec.status = 'error'; rec.exitCode = -1; rec.endedAt = new Date().toISOString(); } execSaveRec(rec); return {ok: false, error: e.message, stdout: '', stderr: e.message}; }
     if (!rec.output && !rec.quiet && (r.stdout || r.stderr)) rec.output = (String(r.stdout || '') + String(r.stderr || ''));
     if (rec.status === 'running') { rec.status = r.ok ? 'done' : 'error'; rec.exitCode = r.code == null ? null : r.code; rec.endedAt = new Date().toISOString(); }
-    execSaveRec(rec); return r;
+    execSaveRec(rec); actStamp(rec.label, rec.status==='done'?'✔':'✖'); return r;
   } finally {
     studioFollow.yielding = false;
     if (resume && studioFollow.desired) { const ses = studioFollow.session; setTimeout(() => startStudioFollow(ses, {tail: 60}).catch(() => {}), 500).unref(); }
@@ -383,6 +396,7 @@ async function api(path, d) {
   if (path === '/api/usage') { const r = await runColab(['usage'], {timeout: 15000}); const t = (r.stdout || '') + (r.stderr || ''); const b = t.match(/Current balance:\s*([\d.]+)\s*compute units/); const u = t.match(/Usage rate:\s*([\d.]+)\/hr/); const a = t.match(/Active assignments:\s*(\d+)/); return {ok: r.ok, balance: b ? Number(b[1]) : null, rate: u ? Number(u[1]) : null, assignments: a ? Number(a[1]) : null, raw: t.trim()}; }
   if (path === '/api/live') { try { const t = await readFile(join(ROOT, 'prueba', 'live.log'), 'utf8'); return {ok: true, tail: t.slice(-60000)}; } catch { return {ok: true, tail: '(aún sin eventos)'}; } }
   if (path === '/api/exec/current') return {ok: true, exec: execRec};
+  if (path === '/api/activity') { const since=Number(d.since)||0; return {ok:true, seq:activitySeq, items:activity.filter(a=>a.seq>since).slice(-1000)}; }
   if (path === '/api/exec/stop') { if (studioFollow.rec && studioFollow.rec.status === 'running') { await stopStudioFollow({restartKernel: true}); return {ok: true, stopped: true, follower: true, note: 'log en vivo parado y kernel liberado'}; } const p=currentProc; const ses=(execRec&&execRec.session)||''; if(execRec&&execRec.status==='running'){execRec.status='error';execRec.exitCode=-15;execRec.endedAt=new Date().toISOString();execRec.output=(execRec.output||'')+'\n[panel] Celda parada por el usuario; reiniciando kernel para liberarlo de verdad.\n';execSaveRec(execRec);} if(p){try{p.kill('SIGTERM')}catch{} setTimeout(()=>{try{p.kill('SIGKILL')}catch{}},3000).unref(); if(ses) await runColab(['restart-kernel','-s',session(ses)],{timeout:120000}); return {ok:true,stopped:true,pid:p.pid||null};} return {ok:true,stopped:false,note:'no habia proceso vivo'}; }
   if (path === '/api/studio/launch') { const busy=busyCellError(d); if(busy) return busy; const dir = await mkdtemp(join(tmpdir(), 'dsh-studio-')), f = join(dir, 'cell.py'); await writeFile(f, [...CELL_HEADER, STUDIO_CELL].join('\n')); try { const r = await execRun({session:d.session,label:'Lanzar Studio',source:'Studio en segundo plano + log'}, 'Lanzar Studio', (onData) => runColab(['exec', '--timeout', '360', '-s', session(d.session), '-f', f], {timeout: 420000, onData})); const m = String(r.stdout||'').match(/STUDIO_ENLACE: (\S+)/); const fol = await startStudioFollow(d.session, {tail: 120}).catch((e) => ({ok: false, error: e.message})); return {...r, studioLink: m ? m[1] : null, following: !!fol.following}; } finally { setTimeout(() => rm(dir, {recursive: true, force: true}), 60000).unref(); } }
   if (path === '/api/studio/log') return startStudioFollow(d.session, {tail: Math.min(500, Math.max(0, Number(d.lines) || 120))});
