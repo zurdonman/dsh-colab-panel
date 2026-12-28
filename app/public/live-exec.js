@@ -14,7 +14,7 @@ function execPushLog(text) {
   if (!t.trim()) return;
   state.logs.push(t);
   const el = document.getElementById('logs');
-  if (el) el.textContent = state.logs.slice(-400).join('\n');
+  if (el) el.textContent = state.logs.join('\n');
   const lview = document.getElementById('view-logs');
   if (lview && lview.classList.contains('active')) el.scrollTop = el.scrollHeight;
 }
@@ -82,12 +82,23 @@ function execRenderMeta(e) {
   if (tm) { tm.hidden = false; tm.textContent = (e.status === 'running' ? '● ' : '') + execClock(dur); }
 }
 
+/* Lineas "[Muse] ..." = pensamiento/descripcion de Muse en el log: destacadas */
+function logHtml(text) {
+  return String(text || '').split('\n').map((l) => {
+    const esc = escapeHtml(l);
+    return /^\s*\[Muse\]/.test(l) ? '<span class="claude-line">' + esc + '</span>' : esc;
+  }).join('\n');
+}
+
 function execRenderOut(e) {
   const out = document.getElementById('execOut');
   if (!out) return;
   const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
-  out.textContent = e.output || '(sin salida todavía)';
+  if (e.label === 'Log de Studio en vivo') out.innerHTML = logHtml(e.output || '(esperando log…)');
+  else out.textContent = e.output || '(sin salida todavía)';
   if (atBottom) out.scrollTop = out.scrollHeight;
+  const ci = window.__runningCell;
+  if (ci != null && e.output) { const pre = document.querySelectorAll('.cell-output pre')[ci]; if (pre) { const b = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40; pre.textContent = e.output; if (b) pre.scrollTop = pre.scrollHeight; } const cell = state.notebook && state.notebook.cells && state.notebook.cells[ci]; if (cell) cell.outputs = [{output_type: e.status === 'error' ? 'error' : 'stream', text: e.output}]; }
 }
 
 function execRender(e) {
@@ -118,7 +129,7 @@ function logOutput(label, out, isError) {
   if (streamed) { seen.text = ''; seen.pending = ''; }
   else state.logs.push(t);
   const el = document.getElementById('logs');
-  if (el) el.textContent = state.logs.slice(-400).join('\n');
+  if (el) el.textContent = state.logs.join('\n');
 }
 
 async function execPoll() {
@@ -140,12 +151,13 @@ async function execPoll() {
   if (out.length > seen.len) {
     const chunk = out.slice(seen.len);
     seen.len = out.length;
-    seen.text = (seen.text + chunk).slice(-200000);
+    seen.text = seen.text + chunk;
     seen.lastAt = Date.now();
     seen.pending = (seen.pending || '') + chunk;
     const parts = seen.pending.split('\n');
     seen.pending = parts.pop();
-    if (parts.length) execPushLog(parts.join('\n'));
+    // El log en vivo no se vuelca al Registro (creceria sin fin): vive en Ejecucion.
+    if (parts.length && e.label !== 'Log de Studio en vivo') execPushLog(parts.join('\n'));
   }
   if (!seen.done && e.status !== 'running') {
     seen.done = true;
@@ -215,3 +227,65 @@ async function toggleKeepalive() {
 
 setInterval(keepaliveStatus, 20000);
 keepaliveStatus();
+
+async function stopExec(){try{const x=await fetch('/api/exec/stop',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});const r=await x.json();toast(r.stopped?'Celda parada':'No habia celda viva');refreshExecView()}catch(e){toast('Error parando: '+e.message)}}
+
+async function launchStudio(){const ses=(document.querySelector('#activeSession')||{}).value||localStorage.getItem('colab.session')||'dsh-colab';openView('exec');toast('Lanzando Studio en '+ses+'...');try{const x=await fetch('/api/studio/launch',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({session:ses})});const r=await x.json();if(r.busy)toast('Kernel ocupado: para la celda anterior primero');else if(r.studioLink)toast('Studio listo: enlace y log en vivo en Ejecucion');else toast('Studio lanzado, sin enlace aun: mira Ejecucion');refreshExecView()}catch(e){toast('Error lanzando Studio: '+e.message)}}
+
+/* ===== Log de Studio EN VIVO por SSE: fluye solo, sin traerlo a boton =====
+   El servidor sigue /content/studio.log en Colab y empuja cada linea al
+   instante. Al lanzar Studio arranca solo; el boton alterna seguir/parar.
+   Las lineas "[Muse] ..." se destacan (pensamiento de Muse en el log). */
+state.studioFollowing = false;
+state.studioLogText = '';
+function studioBtn() {
+  const b = document.getElementById('studioLogBtn');
+  if (b) b.textContent = state.studioFollowing ? '■ Parar log Studio' : '📄 Log Studio en vivo';
+}
+function studioRender() {
+  const out = document.getElementById('execOut');
+  if (!out) return;
+  const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+  out.innerHTML = logHtml(state.studioLogText || '(esperando log de Studio…)');
+  if (atBottom) out.scrollTop = out.scrollHeight;
+  const meta = document.getElementById('execMeta');
+  if (meta && state.studioFollowing) meta.innerHTML = '<b>Log de Studio en vivo</b> <span class="muted">·</span> ● siguiendo /content/studio.log en tiempo real';
+}
+try {
+  const studioES = new EventSource('/api/studio/log/stream');
+  studioES.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.type === 'snapshot') {
+      state.studioFollowing = !!m.following;
+      state.studioLogText = m.output || '';
+      studioBtn();
+      if (m.following) studioRender();
+    } else if (m.type === 'chunk') {
+      state.studioLogText = (state.studioLogText + m.text).slice(-200000);
+      studioRender();
+    } else if (m.type === 'status') {
+      state.studioFollowing = !!m.following;
+      if (m.following) state.studioLogText = '';
+      studioBtn();
+      if (m.following) studioRender();
+    }
+  };
+} catch (e) {}
+async function studioLog() {
+  const ses = (document.querySelector('#activeSession') || {}).value || localStorage.getItem('colab.session') || 'dsh-colab';
+  openView('exec');
+  try {
+    if (state.studioFollowing) {
+      toast('Parando log en vivo y liberando kernel…');
+      await fetch('/api/studio/log/stop', {method: 'POST', headers: {'content-type': 'application/json'}, body: '{}'});
+      toast('Log parado, kernel libre');
+    } else {
+      const x = await fetch('/api/studio/log', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({session: ses, lines: 120})});
+      const r = await x.json();
+      if (r.busy) toast('Kernel ocupado por otra celda: el log arrancara al terminar');
+      else toast('Log de Studio en vivo, fluyendo solo');
+    }
+  } catch (e) { toast('Error log Studio: ' + e.message); }
+  studioBtn();
+  refreshExecView();
+}

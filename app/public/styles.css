@@ -39,3 +39,8 @@
 .exec-progress span{position:absolute;right:4px;top:-17px;font-size:11px;color:#8fb0dd}
 
 .navtime{font-size:10px;color:#8fb0dd;margin-left:4px;font-variant-numeric:tabular-nums}
+
+.cell-output pre{max-height:60vh;overflow:auto}
+
+/* Lineas [Muse] en el log en vivo: pensamiento/descripcion de Muse */
+.claude-line{color:#ffd479;font-weight:600;background:rgba(255,180,60,.08);display:inline-block;width:100%}
